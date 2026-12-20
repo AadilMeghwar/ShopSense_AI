@@ -9,11 +9,20 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 import streamlit as st
-from bs4 import BeautifulSoup
 from groq import Groq
 
+try:
+    from bs4 import BeautifulSoup
+except ModuleNotFoundError:
+    st.set_page_config(page_title="ShopSense AI — Setup Required", page_icon="⚠️")
+    st.error(
+        "Missing dependency `beautifulsoup4`. Add `requirements.txt` with "
+        "`beautifulsoup4>=4.12.0` to your repository root and reboot the app."
+    )
+    st.stop()
+
 # ---------------------------------------------------------------------------
-# Page Config & Responsive Styling
+# Page Config & Responsive Styling (Dark/Light Safe)
 # ---------------------------------------------------------------------------
 st.set_page_config(
     page_title="ShopSense AI — Store Analyzer & Shopping Agent",
@@ -34,7 +43,7 @@ CUSTOM_CSS = """
         color: #f8fafc;
         padding: 1.5rem 1.75rem;
         border-radius: 16px;
-        border: 1px solid rgba(255, 255, 255, 0.12);
+        border: 1px solid rgba(255, 255, 255, 0.14);
         margin-bottom: 1.25rem;
     }
     .hero-card h1 {
@@ -49,23 +58,25 @@ CUSTOM_CSS = """
         font-size: 0.98rem;
     }
     .metric-box {
-        background: #f8fafc;
-        border: 1px solid #e2e8f0;
+        background: #111827;
+        border: 1px solid #334155;
         border-radius: 12px;
         padding: 0.85rem 1rem;
+        min-height: 82px;
     }
     .metric-label {
-        font-size: 0.78rem;
+        font-size: 0.75rem;
         text-transform: uppercase;
         letter-spacing: 0.05em;
-        color: #64748b;
+        color: #94a3b8;
         font-weight: 600;
     }
     .metric-value {
-        font-size: 1.25rem;
+        font-size: 1.15rem;
         font-weight: 700;
-        color: #0f172a;
-        margin-top: 0.15rem;
+        color: #f8fafc;
+        margin-top: 0.25rem;
+        overflow-wrap: anywhere;
     }
     .badge-ok {
         display: inline-block;
@@ -76,10 +87,10 @@ CUSTOM_CSS = """
         font-size: 0.82rem;
         font-weight: 600;
     }
-    .badge-warn {
+    .badge-bad {
         display: inline-block;
-        background: #fef3c7;
-        color: #92400e;
+        background: #fee2e2;
+        color: #991b1b;
         padding: 0.25rem 0.65rem;
         border-radius: 999px;
         font-size: 0.82rem;
@@ -98,28 +109,47 @@ DEFAULT_MODELS = [
     "meta-llama/llama-4-scout-17b-16e-instruct",
 ]
 
-ECOM_KEYWORDS = {
+DEFAULT_MAX_PAGES = 6
+DEFAULT_TEMPERATURE = 0.2
+
+STRONG_ECOM_PHRASES = (
     "add to cart",
+    "add to bag",
     "buy now",
-    "checkout",
+    "proceed to checkout",
     "shopping cart",
+    "shopping bag",
     "in stock",
     "out of stock",
     "sold out",
-    "sku",
-    "wishlist",
+    "cash on delivery",
+    "add to wishlist",
+)
+
+SUPPORT_ECOM_PHRASES = (
+    "return policy",
+    "refund policy",
     "warranty",
     "guarantee",
-    "return policy",
-    "refund",
-    "shipping",
-    "cash on delivery",
+    "shipping policy",
     "subtotal",
-    "variants",
-}
+    "sku",
+)
+
+NON_ECOM_DOMAINS = (
+    "cricbuzz.com",
+    "espncricinfo.com",
+    "espn.com",
+    "wikipedia.org",
+    "bbc.com",
+    "cnn.com",
+    "reddit.com",
+    "youtube.com",
+    "news.",
+)
 
 PRICE_PATTERN = re.compile(
-    r"(?:PKR|Rs\.?|USD|\$|EUR|€|GBP|£|AED|SAR)\s?\d[\d,]*(?:\.\d{1,2})?",
+    r"(?:PKR|Rs\.?|USD|\$|EUR|€|GBP|£|AED|SAR|INR|₹)\s?\d[\d,]*(?:\.\d{1,2})?",
     re.IGNORECASE,
 )
 DOMAIN_PATTERN = re.compile(
@@ -140,7 +170,6 @@ HEADERS = {
 # URL & Security Helpers
 # ---------------------------------------------------------------------------
 def normalize_and_validate_url(raw_url: str) -> tuple[bool, str, str]:
-    """Validate standard web URL syntax and block private/loopback targets."""
     cleaned = (raw_url or "").strip()
     if not cleaned:
         return False, "", "Please enter a website URL."
@@ -219,33 +248,20 @@ def extract_json_ld_products(soup: BeautifulSoup, page_url: str) -> list[dict[st
     return products
 
 
-def crawl_store(start_url: str, max_pages: int = 8) -> dict[str, Any]:
-    base_parsed = urlparse(start_url)
-    base_domain = (base_parsed.hostname or "").lower()
+def crawl_store(start_url: str, max_pages: int = DEFAULT_MAX_PAGES) -> dict[str, Any]:
+    base_domain = (urlparse(start_url).hostname or "").lower()
 
     visited: set[str] = set()
     queue: deque[str] = deque([start_url])
     pages: list[dict[str, Any]] = []
     all_products: list[dict[str, Any]] = []
     prices_found: list[str] = []
-    keyword_hits: set[str] = set()
-    priority_links: list[str] = []
+    strong_hits: set[str] = set()
+    support_hits: set[str] = set()
+    commerce_links: set[str] = set()
 
-    priority_tokens = (
-        "product",
-        "item",
-        "shop",
-        "collection",
-        "cart",
-        "checkout",
-        "warranty",
-        "guarantee",
-        "return",
-        "refund",
-        "shipping",
-        "faq",
-        "policy",
-    )
+    priority_tokens = ("product", "item", "shop", "collection", "cart", "checkout", "warranty", "return", "faq")
+    commerce_link_tokens = ("/cart", "/checkout", "/product", "/products", "/collections", "/shop", "/store")
 
     while queue and len(visited) < max_pages:
         current = queue.popleft()
@@ -261,23 +277,20 @@ def crawl_store(start_url: str, max_pages: int = 8) -> dict[str, Any]:
             continue
 
         soup = BeautifulSoup(html, "html.parser")
-        title = (soup.title.string.strip() if soup.title and soup.title.string else final_url)
+        title = soup.title.string.strip() if soup.title and soup.title.string else final_url
 
-        # Extract JSON-LD products before stripping scripts
-        page_products = extract_json_ld_products(soup, final_url)
-        all_products.extend(page_products)
+        all_products.extend(extract_json_ld_products(soup, final_url))
 
-        # Discover same-domain links
         for a in soup.find_all("a", href=True):
             href = urljoin(final_url, a["href"].split("#")[0].strip())
             p = urlparse(href)
-            if p.scheme not in ("http", "https"):
+            if p.scheme not in ("http", "https") or (p.hostname or "").lower() != base_domain:
                 continue
-            if (p.hostname or "").lower() != base_domain:
-                continue
+            low_path = p.path.lower()
+            if any(tok in low_path for tok in commerce_link_tokens):
+                commerce_links.add(low_path)
             if href not in visited and href not in queue:
                 if any(tok in href.lower() for tok in priority_tokens):
-                    priority_links.append(href)
                     queue.appendleft(href)
                 else:
                     queue.append(href)
@@ -288,38 +301,35 @@ def crawl_store(start_url: str, max_pages: int = 8) -> dict[str, Any]:
         text = " ".join(soup.get_text(separator=" ", strip=True).split())
         lower_text = text.lower()
 
-        for kw in ECOM_KEYWORDS:
+        for kw in STRONG_ECOM_PHRASES:
             if kw in lower_text:
-                keyword_hits.add(kw)
+                strong_hits.add(kw)
+        for kw in SUPPORT_ECOM_PHRASES:
+            if kw in lower_text:
+                support_hits.add(kw)
 
         for match in PRICE_PATTERN.findall(text):
             if len(prices_found) < 40 and match not in prices_found:
                 prices_found.append(match)
 
-        pages.append(
-            {
-                "url": final_url,
-                "title": title[:120],
-                "text": text[:4500],
-            }
-        )
+        pages.append({"url": final_url, "title": title[:120], "text": text[:4500]})
 
-    # Heuristic + signal scoring for e-commerce detection
-    heuristic_score = 0
-    if len(all_products) > 0:
-        heuristic_score += 45
-    if len(prices_found) >= 2:
-        heuristic_score += 25
-    if any(k in keyword_hits for k in ("add to cart", "buy now", "checkout", "shopping cart")):
-        heuristic_score += 20
-    if any(k in keyword_hits for k in ("in stock", "out of stock", "sold out", "warranty", "return policy")):
-        heuristic_score += 10
-    if any(tok in link.lower() for link in priority_links for tok in ("product", "cart", "checkout")):
-        heuristic_score += 10
+    # Compute strict structural e-commerce score
+    score = 0
+    if all_products:
+        score += 40
+    if len(commerce_links) >= 1:
+        score += 25
+    if len(strong_hits) >= 2:
+        score += 20
+    elif len(strong_hits) == 1:
+        score += 10
+    if len(prices_found) >= 3:
+        score += 10
+    if support_hits:
+        score += 5
+    score = min(score, 100)
 
-    heuristic_score = min(heuristic_score, 100)
-
-    # Deduplicate products by name
     dedup_products: list[dict[str, Any]] = []
     seen_names: set[str] = set()
     for prod in all_products:
@@ -330,61 +340,93 @@ def crawl_store(start_url: str, max_pages: int = 8) -> dict[str, Any]:
 
     return {
         "root_url": start_url,
+        "domain": base_domain,
         "pages_crawled": len(pages),
         "pages": pages,
         "products": dedup_products[:25],
         "prices_sample": prices_found[:15],
-        "keyword_hits": sorted(keyword_hits),
-        "heuristic_score": heuristic_score,
+        "strong_hits": sorted(strong_hits),
+        "support_hits": sorted(support_hits),
+        "commerce_links": sorted(commerce_links),
+        "heuristic_score": score,
     }
 
 
-def verify_ecommerce_with_groq(
+def verify_ecommerce_strict(
     client: Groq, model: str, crawl_data: dict[str, Any]
 ) -> dict[str, Any]:
-    """Use Groq to confirm whether the crawled site is an e-commerce store."""
+    """Strict e-commerce gate: blocks sports/news/media sites and requires real store signals."""
+    domain = crawl_data["domain"]
+    if any(domain == d or domain.endswith(f".{d}") or d in domain for d in NON_ECOM_DOMAINS):
+        return {
+            "is_ecommerce": False,
+            "confidence": 5,
+            "store_type": "Sports / Media Site",
+            "reason": "Domain matches a non-e-commerce sports, news, or reference site.",
+        }
+
+    has_store_signals = (
+        len(crawl_data["products"]) > 0
+        or len(crawl_data["commerce_links"]) >= 1
+        or len(crawl_data["strong_hits"]) >= 2
+    )
+
     snippet = "\n\n".join(
         f"[{p['title']} — {p['url']}]\n{p['text'][:1200]}"
         for p in crawl_data["pages"][:4]
     )
     prompt = (
-        "You are an e-commerce classifier. Based on the crawled pages and signals below, "
-        "determine if this website is an e-commerce store where customers browse products, "
-        "prices, stock, or policies.\n"
-        "Respond ONLY with valid JSON: "
-        '{"is_ecommerce": true/false, "confidence": 0-100, "store_type": "string", "reason": "short string"}\n\n'
+        "Classify whether this website is an actual E-COMMERCE STORE where customers buy products "
+        "(NOT a sports portal, live score site, news outlet, blog, wiki, or video site).\n"
+        "Respond ONLY with JSON:\n"
+        '{"is_ecommerce": true/false, "confidence": 0-100, "store_type": "short label", "reason": "short reason"}\n\n'
+        f"Domain: {domain}\n"
         f"Heuristic Score: {crawl_data['heuristic_score']}\n"
-        f"Detected JSON-LD Products: {len(crawl_data['products'])}\n"
-        f"Keyword Hits: {', '.join(crawl_data['keyword_hits'][:12])}\n"
-        f"Excerpt:\n{snippet[:3500]}"
+        f"JSON-LD Products: {len(crawl_data['products'])}\n"
+        f"Commerce Paths: {', '.join(crawl_data['commerce_links'][:8]) or 'None'}\n"
+        f"Strong Cart/Stock Phrases: {', '.join(crawl_data['strong_hits'][:8]) or 'None'}\n"
+        f"Excerpt:\n{snippet[:3200]}"
     )
 
     resp = client.chat.completions.create(
         model=model,
         messages=[{"role": "user", "content": prompt}],
-        temperature=0.1,
-        max_tokens=250,
+        temperature=0.0,
+        max_tokens=220,
     )
     content = (resp.choices[0].message.content or "").strip()
-    json_match = re.search(r"\{.*\}", content, flags=re.DOTALL)
-    if json_match:
+    llm_says_ecom = False
+    llm_conf = crawl_data["heuristic_score"]
+    store_type = "Non-Store Website"
+    reason = "No verified storefront signals detected."
+
+    match = re.search(r"\{.*\}", content, flags=re.DOTALL)
+    if match:
         try:
-            parsed = json.loads(json_match.group(0))
-            return {
-                "is_ecommerce": bool(parsed.get("is_ecommerce", False)),
-                "confidence": int(parsed.get("confidence", crawl_data["heuristic_score"])),
-                "store_type": str(parsed.get("store_type", "Website")),
-                "reason": str(parsed.get("reason", "Classified from page signals.")),
-            }
+            parsed = json.loads(match.group(0))
+            llm_says_ecom = bool(parsed.get("is_ecommerce", False))
+            llm_conf = max(0, min(100, int(parsed.get("confidence", llm_conf))))
+            store_type = (str(parsed.get("store_type") or "").strip() or "Website")[:36]
+            reason = (str(parsed.get("reason") or "").strip() or reason)[:160]
         except Exception:
             pass
 
-    is_ecom = crawl_data["heuristic_score"] >= 30
+    # Hard verification rule: both LLM and structural store evidence must pass
+    is_verified = llm_says_ecom and has_store_signals and crawl_data["heuristic_score"] >= 25
+    if not is_verified:
+        final_conf = min(llm_conf, crawl_data["heuristic_score"], 25)
+        if store_type.lower() in ("e-commerce store", "ecommerce", "online store", "website"):
+            store_type = "Non-Commerce Site"
+        if not has_store_signals:
+            reason = "Rejected: no product schema, cart/checkout paths, or purchase signals found."
+    else:
+        final_conf = max(crawl_data["heuristic_score"], min(llm_conf, 99))
+
     return {
-        "is_ecommerce": is_ecom,
-        "confidence": crawl_data["heuristic_score"],
-        "store_type": "E-Commerce Store" if is_ecom else "General Website",
-        "reason": "Fallback heuristic classification.",
+        "is_ecommerce": is_verified,
+        "confidence": final_conf,
+        "store_type": store_type,
+        "reason": reason,
     }
 
 
@@ -400,14 +442,10 @@ def build_system_prompt(crawl_data: dict[str, Any], verification: dict[str, Any]
     )
     return (
         "You are ShopSense AI, a grounded e-commerce shopping assistant for "
-        f"{crawl_data['root_url']} (Detected Type: {verification['store_type']}).\n"
-        "Answer customer questions about product availability, pricing, discounts, "
-        "warranties/guarantees, shipping, returns, and comparisons.\n"
-        "Rules:\n"
-        "1. Ground every claim in the crawled store data below; cite the exact page URL when possible.\n"
-        "2. If stock status, exact price, or warranty/guarantee terms are missing from the crawled data, "
-        "explicitly say 'Not specified in the crawled pages' instead of guessing.\n"
-        "3. Use concise bullet points or comparison tables when comparing items.\n\n"
+        f"{crawl_data['root_url']} (Store Type: {verification['store_type']}).\n"
+        "Answer only using the crawled store data. Cite page URLs when possible. "
+        "If stock, price, or warranty/guarantee details are missing, say "
+        "'Not specified in the crawled pages'.\n\n"
         f"STRUCTURED PRODUCTS:\n{products_block}\n\n"
         f"SAMPLE PRICES: {', '.join(crawl_data['prices_sample']) or 'None detected'}\n\n"
         f"CRAWLED PAGES:\n{pages_block}"
@@ -415,32 +453,18 @@ def build_system_prompt(crawl_data: dict[str, Any], verification: dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
-# Sidebar: Groq API Configuration
+# Collapsible Sidebar (API Key + Model Only)
 # ---------------------------------------------------------------------------
 with st.sidebar:
-    st.header("⚙️ Groq API Settings")
+    st.header("⚙️ Groq Settings")
     env_key = os.getenv("GROQ_API_KEY", "")
     api_key_input = st.text_input(
         "Groq API Key",
         value=env_key,
         type="password",
         placeholder="gsk_...",
-        help="Enter your Groq API key (or set GROQ_API_KEY in your environment).",
     )
-
-    selected_model = st.selectbox("Model", options=DEFAULT_MODELS, index=0)
-    custom_model = st.text_input(
-        "Custom Model ID (optional)",
-        placeholder="Leave blank to use selected model",
-    )
-    model_id = custom_model.strip() or selected_model
-
-    temperature = st.slider("Temperature", min_value=0.0, max_value=1.0, value=0.25, step=0.05)
-    max_pages = st.slider("Max Pages to Crawl", min_value=2, max_value=15, value=6, step=1)
-    allow_override = st.checkbox(
-        "Allow chat even if e-commerce check is uncertain",
-        value=False,
-    )
+    model_id = st.selectbox("Model", options=DEFAULT_MODELS, index=0)
 
     st.divider()
     if st.button("🗑️ Reset Store & Chat", use_container_width=True):
@@ -455,7 +479,7 @@ st.markdown(
     """
     <div class="hero-card">
         <h1>🛍️ ShopSense AI</h1>
-        <p>Validate any e-commerce URL, extract products, prices, stock &amp; warranty signals, and chat with a grounded shopping agent.</p>
+        <p>Strict e-commerce URL validator, product/policy extractor, and grounded shopping chat agent.</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -466,7 +490,7 @@ with col_url:
     url_input = st.text_input(
         "E-Commerce Website URL",
         value=st.session_state.get("active_url", ""),
-        placeholder="https://example-store.com or store.pk",
+        placeholder="https://example-store.com",
         label_visibility="collapsed",
     )
 with col_btn:
@@ -480,41 +504,37 @@ if analyze_clicked:
         if not valid_url:
             st.error(f"Invalid URL: {url_msg}")
         else:
-            with st.status("Analyzing website & validating e-commerce signals...", expanded=True) as status:
+            with st.status("Validating URL & checking e-commerce signals...", expanded=True) as status:
                 try:
-                    st.write(f"1. Validated URL format: `{normalized_url}`")
-                    st.write(f"2. Crawling up to **{max_pages}** store pages...")
-                    crawl_data = crawl_store(normalized_url, max_pages=max_pages)
-
-                    st.write("3. Verifying e-commerce structure with Groq...")
+                    crawl_data = crawl_store(normalized_url, max_pages=DEFAULT_MAX_PAGES)
                     client = Groq(api_key=api_key_input.strip())
-                    verification = verify_ecommerce_with_groq(client, model_id, crawl_data)
+                    verification = verify_ecommerce_strict(client, model_id, crawl_data)
 
                     st.session_state["active_url"] = normalized_url
                     st.session_state["crawl_data"] = crawl_data
                     st.session_state["verification"] = verification
                     st.session_state["messages"] = []
-                    status.update(label="Store analysis complete!", state="complete", expanded=False)
+                    status.update(label="Analysis complete.", state="complete", expanded=False)
                 except Exception as exc:
                     status.update(label="Analysis failed", state="error")
                     st.error(f"Could not analyze website: {exc}")
 
 # ---------------------------------------------------------------------------
-# Store Snapshot & Chat Interface
+# Verification Result & Gated Chat
 # ---------------------------------------------------------------------------
 crawl_data = st.session_state.get("crawl_data")
 verification = st.session_state.get("verification")
 
 if crawl_data and verification:
-    is_ecom = verification["is_ecommerce"] or crawl_data["heuristic_score"] >= 35
+    verified = verification["is_ecommerce"]
     badge_html = (
         '<span class="badge-ok">✓ E-Commerce Verified</span>'
-        if is_ecom
-        else '<span class="badge-warn">⚠ Low E-Commerce Confidence</span>'
+        if verified
+        else '<span class="badge-bad">✕ Not an E-Commerce Store</span>'
     )
     st.markdown(
         f"**Target:** `{crawl_data['root_url']}` &nbsp; {badge_html} &nbsp; "
-        f"<small style='color:#475569;'>{verification['reason']}</small>",
+        f"<span style='color:#cbd5e1;'>{verification['reason']}</span>",
         unsafe_allow_html=True,
     )
 
@@ -534,16 +554,16 @@ if crawl_data and verification:
 
     st.markdown("")
 
-    if not is_ecom and not allow_override:
-        st.warning(
-            "This site does not strongly look like an e-commerce store. "
-            "Try another store URL, or enable **Allow chat even if e-commerce check is uncertain** in the sidebar."
+    if not verified:
+        st.error(
+            "Chat is blocked because this site did not pass e-commerce verification "
+            "(for example, sports, news, or informational sites are rejected). "
+            "Please enter a real online store URL."
         )
     else:
         chat_tab, data_tab = st.tabs(["💬 Chat with Store Agent", "📦 Extracted Signals & Pages"])
 
         with chat_tab:
-            st.caption("Ask about product availability, pricing, discounts, warranty/guarantee terms, or returns.")
             quick_prompts = [
                 "Which products are listed and what are their prices?",
                 "Is there any warranty, guarantee, or return policy mentioned?",
@@ -584,7 +604,7 @@ if crawl_data and verification:
                             stream = client.chat.completions.create(
                                 model=model_id,
                                 messages=api_messages,
-                                temperature=temperature,
+                                temperature=DEFAULT_TEMPERATURE,
                                 max_tokens=1200,
                                 stream=True,
                             )
@@ -606,9 +626,10 @@ if crawl_data and verification:
             else:
                 st.info("No JSON-LD product schema was found; the agent uses crawled page text.")
 
-            st.subheader("Sample Prices & Signals")
-            st.write("**Prices:**", ", ".join(crawl_data["prices_sample"]) or "None detected")
-            st.write("**Keywords:**", ", ".join(crawl_data["keyword_hits"]) or "None detected")
+            st.subheader("Detected Signals")
+            st.write("**Commerce Paths:**", ", ".join(crawl_data["commerce_links"]) or "None")
+            st.write("**Cart/Stock Phrases:**", ", ".join(crawl_data["strong_hits"]) or "None")
+            st.write("**Prices:**", ", ".join(crawl_data["prices_sample"]) or "None")
 
             st.subheader("Crawled Pages")
             for p in crawl_data["pages"]:
